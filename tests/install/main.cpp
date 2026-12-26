@@ -5,9 +5,14 @@
 #include <aglio/format.hpp>
 //
 #define AGLIO_OSTREAM_DEFINE_STD
+#include <aglio/codec.hpp>
+#include <aglio/inbox.hpp>
 #include <aglio/ostream.hpp>
 #include <aglio/packager.hpp>
+#include <aglio/preamble.hpp>
 #include <aglio/serializer.hpp>
+#include <aglio/shape.hpp>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -61,6 +66,23 @@ int main() {
     Message out{};
     check(aglio::Packager<Config>::unpack(buffer, out).has_value(), "unpack");
     check(out == in, "round trip");
+
+    // the headers added later: whole-buffer codec, Inbox, shape hash, preamble
+    std::vector<std::byte> body{};
+    check(aglio::encode<Config::Size_t>(body, in), "encode");
+    Message decoded{};
+    check(aglio::decode<Config::Size_t>(body, decoded) && decoded == in, "decode");
+
+    aglio::Inbox<aglio::Packager<Config>, std::vector<std::byte>> inbox{};
+    inbox.append(buffer);
+    Message taken{};
+    check(inbox.take(taken).has_value() && taken == in, "Inbox::take");
+    inbox.release();
+    check(inbox.pending().empty(), "Inbox::release");
+
+    constexpr std::uint64_t shape = aglio::shapeHashV<Config::Size_t, Message>;
+    using Pre                     = aglio::Preamble<"AgI\n">;
+    check(Pre::check(Pre::bytes(shape), shape) == Pre::Check::same, "Preamble");
 
     check(std::format("{}", in) == R"({id: 7, name: hello, value: optional(42)})", "std::format");
 

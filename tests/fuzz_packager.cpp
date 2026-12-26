@@ -1,9 +1,11 @@
-// libFuzzer entry point for Packager::unpack and ::validate, which consume bytes straight off the
-// wire: no input may crash, hang, read out of bounds or over-allocate.
+// libFuzzer entry point for Packager::unpack, ::validate and ::take and for Inbox, which consume
+// bytes straight off the wire: no input may crash, hang, read out of bounds or over-allocate, and an
+// Inbox fed in pieces finds the frames one whole buffer gives.
 //
 // Layout: byte 0 picks the case from fuzz_cases.hpp, byte 1 the BoundedBuffer capacity, rest is wire.
 #include "fuzz_cases.hpp"
 
+#include <aglio/inbox.hpp>
 #include <aglio/packager.hpp>
 #include <algorithm>
 #include <array>
@@ -12,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -228,6 +231,113 @@ void run(std::span<std::byte const> wire,
     }
 }
 
+// The frames a searching unpack finds in `wire`, as one buffer, packed again (what a frame's
+// "consumed" spans also holds the bytes skipped before it, which differ with the pieces).
+template<typename Case>
+std::vector<std::vector<std::byte>> framesWhole(std::span<std::byte const> wire) {
+    using Packager = aglio::Packager<typename Case::Config>;
+    std::vector<std::vector<std::byte>> frames;
+    while(!wire.empty()) {
+        typename Case::Type v{};
+        auto const          r = Packager::unpack(wire, v);
+        std::size_t const   n = r ? r->consumed : r.error().consumed;
+        if(n == 0) { break; }
+        if(r) {
+            std::vector<std::byte> again;
+            static_cast<void>(packLike<Case>(again, v, *r));
+            frames.push_back(std::move(again));
+        }
+        wire = wire.subspan(n);
+    }
+    return frames;
+}
+
+// Strict take at the front, frame after frame: never more than offered, wanted() agrees, and a
+// frame take accepts is one unpack accepts with the same length. Then the same bytes through an
+// Inbox in pieces of `piece` bytes, which has to find the frames the whole buffer gives - for take
+// and for the searching unpack.
+template<typename Case>
+void runStrict(std::span<std::byte const> wire,
+               std::size_t                piece) {
+    using Packager = aglio::Packager<typename Case::Config>;
+    using Type     = typename Case::Type;
+    if constexpr(requires(Type v) { Packager::take(wire, v); }) {
+        std::size_t takes{};
+        {
+            auto span = wire;
+            while(true) {
+                Type       v{};
+                auto const r = Packager::take(span, v);
+                if(!r) {
+                    auto const e = r.error();
+                    if(e.kind == aglio::TakeErrorKind::needMore
+                       && (e.wanted <= span.size() || Packager::wanted(span) != e.wanted))
+                    {
+                        std::abort();
+                    }
+                    if(e.kind == aglio::TakeErrorKind::tooLong
+                       && e.wanted <= Packager::maxFrameSize)
+                    {
+                        std::abort();
+                    }
+                    break;
+                }
+                if(*r > span.size() || *r < Packager::frameHeaderSize || *r > Packager::maxFrameSize
+                   || Packager::wanted(span) != *r)
+                {
+                    std::abort();
+                }
+                Type       u{};
+                auto const frame = span.first(*r);
+                auto const ur    = Packager::unpack(frame, u);
+                if(!ur || ur->consumed != *r) { std::abort(); }
+                ++takes;
+                span = span.subspan(*r);
+            }
+        }
+        aglio::Inbox<Packager, std::vector<std::byte>> inbox;
+        std::size_t                                    inboxTakes{};
+        bool                                           stopped{};
+        for(std::size_t at = 0; at < wire.size() && !stopped; at += piece) {
+            auto const chunk = wire.subspan(at, std::min(piece, wire.size() - at));
+            if(inbox.append(chunk) != chunk.size()) { std::abort(); }
+            while(true) {
+                Type       v{};
+                auto const r = inbox.take(v);
+                if(r) {
+                    ++inboxTakes;
+                    continue;
+                }
+                stopped = r.error().kind != aglio::TakeErrorKind::needMore;
+                break;
+            }
+        }
+        if(inboxTakes != takes) { std::abort(); }
+    }
+
+    auto const                                     whole = framesWhole<Case>(wire);
+    aglio::Inbox<Packager, std::vector<std::byte>> inbox;
+    std::vector<std::vector<std::byte>>            got;
+    for(std::size_t at = 0; at < wire.size(); at += piece) {
+        auto const chunk = wire.subspan(at, std::min(piece, wire.size() - at));
+        if(inbox.append(chunk) != chunk.size()) { std::abort(); }
+        while(true) {
+            Type       v{};
+            auto const before = inbox.pending();
+            auto const r      = inbox.unpack(v);
+            if(!r) {
+                if(r.error().consumed > before.size()) { std::abort(); }
+                if(r.error().consumed == 0) { break; }
+                continue;
+            }
+            std::vector<std::byte> again;
+            static_cast<void>(packLike<Case>(again, v, *r));
+            got.push_back(std::move(again));
+        }
+    }
+    if(got != whole) { std::abort(); }
+}
+
 // Frames `material` as one to three packages via the real pack(), so size field and CRCs are correct
 // by construction. False if the config refuses, e.g. body over Config::maxSize.
 template<typename Case>
@@ -327,6 +437,7 @@ extern "C" int LLVMFuzzerTestOneInput(std::uint8_t const* data,
 
     Test::fuzz::withCase(selector, [wire, packLimit](auto testCase) {
         run<decltype(testCase)>(wire, packLimit);
+        runStrict<decltype(testCase)>(wire, 1 + packLimit);
     });
     return 0;
 }

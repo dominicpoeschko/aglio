@@ -11,7 +11,7 @@
     #include <tuple>
     #include <utility>
 
-template<aglio::Described T>
+template<aglio::FormatsAsStruct T>
 struct remote_fmt::formatter<T> {
     static consteval auto getNamedFmtString() {
         constexpr auto  n    = glz::reflect<T>::size;

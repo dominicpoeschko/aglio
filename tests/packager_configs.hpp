@@ -97,11 +97,11 @@ namespace Configs {
         static constexpr std::uint16_t packageStart = 0xABCD;
     };
 
-    // Body size limit far below what the message types serialize to, so the maxSize rejection
-    // path is reachable.
+    // A frame limit far below what the message types serialize to, so the maxSize rejection path
+    // is reachable: maxSize caps the whole frame, and the 6-byte header leaves 2 body bytes.
     struct SmallMax {
         using Size_t                                = std::uint32_t;
-        static constexpr std::uint32_t maxSize      = 4;
+        static constexpr std::uint32_t maxSize      = 8;
         static constexpr std::uint16_t packageStart = 0xABCD;
     };
 

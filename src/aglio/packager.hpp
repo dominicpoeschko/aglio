@@ -1,5 +1,6 @@
 #pragma once
 
+#include "codec.hpp"
 #include "serialization_buffers.hpp"
 #include "serializer.hpp"
 
@@ -19,6 +20,22 @@ namespace aglio {
 enum class UnpackErrorKind : std::uint8_t {
     needMoreData,
     parseFailure,
+};
+
+/// Why Packager::take took no frame.
+enum class TakeErrorKind : std::uint8_t {
+    needMore,    ///< the frame is not all there yet: `wanted` says how many bytes it needs in all
+    tooLong,     ///< its header announces a frame longer than maxSize
+    malformed,   ///< the bytes at the front are no frame of this config, or its body is no T
+};
+
+struct TakeError {
+    TakeErrorKind kind{TakeErrorKind::needMore};
+    /// needMore and tooLong: the bytes the frame needs in all, as far as known (the header's size
+    /// until the header is there); malformed: 0.
+    std::size_t wanted{};
+
+    constexpr bool operator==(TakeError const&) const = default;
 };
 
 namespace Detail {
@@ -196,6 +213,9 @@ namespace Detail {
 
         static constexpr std::size_t headerSize{packageStartSize + packageSizeSize + headerDataSize
                                                 + (Config::useHeaderCrc ? crcSize : 0)};
+
+        static_assert(static_cast<std::size_t>(maxSize) >= headerSize + crcSize,
+                      "maxSize caps the whole frame: it has to hold at least the header and CRC");
 
         template<typename Buffer>
         struct BufferAdapter {
@@ -497,7 +517,8 @@ namespace Detail {
 
                 Size_t const readBodySize = headerField<Size_t>(span, packageStartSize);
 
-                if(readBodySize > maxSize || readBodySize < crcSize) {
+                // maxSize caps the whole frame, as pack() writes it
+                if(readBodySize > maxSize - headerSize || readBodySize < crcSize) {
                     skip();
                     continue;
                 }
@@ -545,6 +566,51 @@ namespace Detail {
             }
         }
 
+        /// The header at the front, judged without searching. kind needMore with wanted != 0: the
+        /// header is not all there; kind needMore with wanted == 0: the header is good and the
+        /// frame is `frame` bytes long; malformed or tooLong: refused (wanted: the announced frame
+        /// for tooLong, 0 for malformed).
+        struct StrictHeader {
+            TakeErrorKind kind{TakeErrorKind::needMore};
+            std::size_t   wanted{};
+            std::size_t   frame{};
+        };
+
+        static constexpr StrictHeader strictHeader(std::span<std::byte const> in) {
+            if(in.size() < headerSize) { return {TakeErrorKind::needMore, headerSize, 0}; }
+            if constexpr(Config::usePackageStart) {
+                if(headerField<PackageStart_t>(in, 0) != packageStart) {
+                    return {TakeErrorKind::malformed, 0, 0};
+                }
+            }
+            if constexpr(Config::useHeaderCrc) {
+                Crc_t readHeaderCrc{};
+                if(!headerRead<Crc_t, crcSize>(
+                     readHeaderCrc,
+                     in.subspan(packageStartSize + packageSizeSize + headerDataSize)))
+                {
+                    return {TakeErrorKind::malformed, 0, 0};
+                }
+                if(Config::Crc::calc(in.first(packageStartSize + packageSizeSize + headerDataSize))
+                   != readHeaderCrc)
+                {
+                    return {TakeErrorKind::malformed, 0, 0};
+                }
+            }
+            Size_t const readBodySize = headerField<Size_t>(in, packageStartSize);
+            if(readBodySize < crcSize) { return {TakeErrorKind::malformed, 0, 0}; }
+            if(readBodySize > maxSize - headerSize) {
+                constexpr std::size_t most = std::numeric_limits<std::size_t>::max();
+                auto const            body = static_cast<std::size_t>(readBodySize);
+                return {TakeErrorKind::tooLong,
+                        body > most - headerSize ? most : headerSize + body,
+                        0};
+            }
+            return {TakeErrorKind::needMore,
+                    0,
+                    headerSize + static_cast<std::size_t>(readBodySize)};
+        }
+
     public:
         struct UnpackSuccess : HeaderDataBase {
             std::size_t consumed;
@@ -565,8 +631,21 @@ namespace Detail {
         /// body's CRC, as configured.
         static constexpr std::size_t frameOverhead{headerSize + crcSize};
 
-        /// The longest frame pack() writes: the configured maxSize caps the whole frame.
+        /// The longest frame: maxSize caps the whole frame - header, body and CRCs - both where
+        /// pack() writes and where unpack(), validate() and take() read.
         static constexpr std::size_t maxFrameSize{maxSize};
+
+        /// The bytes before the body: start, size, header data and header CRC, as configured.
+        static constexpr std::size_t frameHeaderSize{headerSize};
+
+        /// The frame pack() writes for v: frameOverhead and v's serialized size. 0 where pack()
+        /// refuses v whatever the buffer: no serialized form, or a frame longer than maxFrameSize.
+        template<typename T>
+        static constexpr std::size_t packedSize(T const& v) {
+            std::optional<std::size_t> const body = aglio::Detail::countBytes<Size_t>(v);
+            if(!body || *body > maxFrameSize - frameOverhead) { return 0; }
+            return frameOverhead + *body;
+        }
 
         /// The longest frame pack() writes for any T: its body at maxSerializedSizeV.
         template<typename T>
@@ -661,6 +740,61 @@ namespace Detail {
                 if constexpr(Config::useHeaderData) { success.headerData = result->headerData; }
                 return success;
             }
+        }
+
+        /// How many bytes the frame at the front of `in` needs in all: the header's size until the
+        /// header is there, then the whole frame. When `in` holds that many, take() decides; a header
+        /// take() refuses (malformed, tooLong) gives the header's size, which `in` already holds.
+        static constexpr std::size_t wanted(std::span<std::byte const> bytes) {
+            auto const header = strictHeader(bytes);
+            if(header.kind == TakeErrorKind::needMore && header.wanted != 0) {
+                return header.wanted;
+            }
+            if(header.kind != TakeErrorKind::needMore) { return headerSize; }
+            return header.frame;
+        }
+
+        /// The frame at the very front of `in`, read into v: the bytes it took (header and body).
+        /// Strict, for a reliable byte stream: nothing is searched or skipped. A start marker or
+        /// header CRC that does not match, a body CRC that does not, a body that is no T or one with
+        /// bytes left over are `malformed`; a header announcing more than maxSize is `tooLong`
+        /// before its body arrives; a frame not all there is `needMore`. A BytesView in v points
+        /// into `in`.
+        template<typename T>
+            requires(!Config::useHeaderData)
+        static constexpr std::expected<std::size_t,
+                                       TakeError>
+        take(std::span<std::byte const> bytes,
+             T&                         v) {
+            auto const header = strictHeader(bytes);
+            if(header.kind != TakeErrorKind::needMore) {
+                return std::unexpected(TakeError{header.kind, header.wanted});
+            }
+            if(header.wanted != 0) {
+                return std::unexpected(TakeError{header.kind, header.wanted});
+            }
+            if(bytes.size() < header.frame) {
+                return std::unexpected(TakeError{TakeErrorKind::needMore, header.frame});
+            }
+            std::size_t const body = header.frame - headerSize - crcSize;
+            if constexpr(Config::useCrc) {
+                Crc_t readBodyCrc{};
+                if(!headerRead<Crc_t, crcSize>(readBodyCrc, bytes.subspan(headerSize + body))) {
+                    return std::unexpected(TakeError{TakeErrorKind::malformed, 0});
+                }
+                auto const calced = Config::Crc::calc(
+                  bytes.subspan(Config::useHeaderCrc ? headerSize : 0,
+                                (Config::useHeaderCrc ? 0 : headerSize) + body));
+                if(calced != readBodyCrc) {
+                    return std::unexpected(TakeError{TakeErrorKind::malformed, 0});
+                }
+            }
+            auto       bodyBytes = bytes.subspan(headerSize, body);
+            auto const ec        = Serializer::deserialize(bodyBytes, v);
+            if(ec || ec.location != body) {
+                return std::unexpected(TakeError{TakeErrorKind::malformed, 0});
+            }
+            return header.frame;
         }
 
         struct ValidateSuccess : HeaderDataBase {
@@ -760,6 +894,11 @@ namespace Detail {
     };
 
 }   // namespace Detail
+
+/// A buffer whose room is known from its type (max_size() == capacity(), both static, or a static
+/// `fixedCapacity`): a static vector, a SpanBuffer. pack() writes such a buffer in one window.
+template<typename B>
+concept FixedCapacityBuffer = Detail::fixedCapacityV<B>;
 
 template<typename CrcType>
 struct CrcConfig {

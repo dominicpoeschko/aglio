@@ -100,7 +100,7 @@ void printMember(Stream&          os,
 
 // Helper to iterate over the members of a Described type.
 template<typename Stream,
-         aglio::Described T,
+         aglio::FormatsAsStruct T,
          std::size_t... Is>
 void printMembers(Stream&  os,
                   T const& v,
@@ -108,7 +108,7 @@ void printMembers(Stream&  os,
 }   // namespace aglio::Detail
 
 template<typename Stream,
-         aglio::Described T>
+         aglio::FormatsAsStruct T>
 Stream& operator<<(Stream& os AGLIO_LIFETIMEBOUND,
                    T const&   v) {
     os << '{';
@@ -149,7 +149,7 @@ void printMember(Stream&          os,
 
 // Helper to iterate over the members of a Described type.
 template<typename Stream,
-         aglio::Described T,
+         aglio::FormatsAsStruct T,
          std::size_t... Is>
 void printMembers(Stream&  os,
                   T const& v,

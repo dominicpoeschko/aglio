@@ -44,7 +44,7 @@ struct fmt::formatter<std::byte, char> : fmt::formatter<unsigned, char> {
 };
     #endif
 
-template<aglio::Described T>
+template<aglio::FormatsAsStruct T>
 struct fmt::formatter<T> {
     template<typename ParseContext>
     constexpr auto parse(ParseContext& ctx) const {

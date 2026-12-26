@@ -103,6 +103,18 @@ if(auto res = Packager::unpack(wire, out)) {   // std::expected<UnpackSuccess, U
 }
 ```
 
+`unpack` searches the buffer for a frame and never erases from it: what it reports in
+`consumed` is for the caller to drop (an `aglio::Inbox` does that for you).
+
+| result | `consumed` | the bytes |
+|---|---|---|
+| success | everything up to the end of the frame - junk skipped in front of it included | drop them all |
+| `parseFailure` (configs with `HeaderData` only) | up to the end of the frame that failed: a body CRC that does not hold, a body that is no `T` or has bytes left over; `headerData` is the frame's, so it can be answered | drop them all |
+| `needMoreData` | the bytes before the first place a frame can still start: a header whose body has not all come, or a tail too short to judge | drop them; the rest waits for more bytes |
+
+Without `HeaderData`, a frame whose body is not a `T` is searched past like junk. An enum is
+read as its integer, unchecked: a value no enumerator has arrives as it is.
+
 `pack` appends to the buffer and returns `false` when the package does not fit, leaving the
 buffer as it was. The buffer can be a `std::vector<std::byte>` or one of fixed capacity — a
 static vector whose `max_size()` and `capacity()` are static and equal, such as
@@ -128,7 +140,112 @@ static_assert(Packager::requireAlwaysFits<Telemetry>());             // the same
 ```
 
 A serializer of your own whose wire format is not the generic one for its type's shape states its
-bound as `static constexpr std::size_t maxSerializedSize`.
+bound as `static constexpr std::size_t maxSerializedSize`. The type has a fixed serialized size
+(`serializedSizeV`) only where its serializer says `genericShape = true` (the bytes aglio's rules give
+its shape, see [below](#schema-hash-and-preamble)) or `aglio::SerializedSize` is specialized for it
+with the number it writes; without either, what holds it is written field by field.
+
+`maxSize` caps the **whole frame** - header, body and CRCs - on both sides: `pack` refuses a frame
+longer than it, and `unpack`, `validate` and `take` refuse a header announcing one (`unpack` and
+`validate` skip it at once instead of waiting for its body; `take` says `tooLong`). So `maxSize`
+also bounds what a receiver ever has to hold. A config's `maxSize` must hold at least its header
+and CRC (a static_assert says so).
+`Packager::packedSize(v)` is the frame `pack` writes for `v` - 0 when `pack` refuses `v` whatever the
+buffer: it cannot be written, or its frame is longer than `maxSize` -, `Packager::frameHeaderSize` the
+bytes before the body. `aglio::SpanBuffer` packs into memory the caller owns (a DMA block, a ring's
+contiguous reserve) and never past it - `written()` is the frame, `clear()` makes the whole span
+room again for the next, `empty()` says whether anything is in it; `aglio::FixedCapacityBuffer` is the concept of a buffer
+whose room is known from its type.
+
+### Strict framing over a reliable stream: `take`, `wanted`, `Inbox`
+
+`unpack` searches: it skips what is no frame, which is right for a line that drops and garbles
+bytes. Over TCP or USB a frame is at the front or the stream is broken, and `take` says which:
+
+```cpp
+auto r = Packager::take(bytes, msg);   // std::expected<std::size_t, aglio::TakeError>
+// r: the bytes the frame used. r.error().kind: needMore (r.error().wanted = bytes needed in all),
+// tooLong (the header announces more than maxSize - known before the body arrives), malformed.
+std::size_t n = Packager::wanted(bytes);   // the header's size, then the whole frame's
+```
+
+`take` needs a config without `HeaderData`. `aglio::Inbox<Packager, Storage>` is the receive side
+written once: bytes go in at the back (`append`, or `writable(n)` + `commit(k)` to read into it
+directly; what is not committed never came, so a failed read needs nothing), frames come out at the front (`take`, or the searching `unpack`), `consume(n)` drops
+bytes the caller read itself. Storage is a `std::vector<std::byte>` (grows) or a static vector
+(`append` returns how many bytes fit; for `take`, a frame larger than it is `tooLong`). `unpack`
+has no `tooLong`: it needs a Storage that holds `Packager::maxFrameSize` (a smaller one would
+wait for an announced frame forever). A static_assert checks it where `max_size()` is a constant:
+a static one, or a constexpr member of a Storage constant evaluation can make (a static vector).
+A Storage whose `max_size()` is known only at run time is not checked: it has to be given that
+much by its owner.
+What a frame used is dropped on the next `take`/`unpack`/`consume`, so a `BytesView` the frame
+handed out stays valid until then (and, with a vector, until the next `append`). `release()` drops
+it now - right after the handler, so that `append` has the room of a full Storage again.
+`abandonFront()` drops that frame and one byte more: the next `unpack` searches on behind a header
+whose body does not come (an age limit on a waiting frame).
+
+### Fixed bytes, borrowed bytes, whole buffers
+
+```cpp
+struct Hello {
+    aglio::Constant<"AgT\n"> magic;   // these 4 bytes on the wire, no count; anything else is refused
+    std::uint32_t            version;
+};
+struct Chunk {
+    std::uint32_t         offset;
+    aglio::BytesView<512> data;      // a count and up to 512 bytes; read, it points into the input
+};
+
+std::vector<std::byte> out;
+aglio::encode<std::uint16_t>(out, msg);           // out holds exactly msg's bytes, or is empty
+aglio::decode<std::uint16_t>(bytes, msg);         // true only when all of `bytes` was msg
+aglio::serializedSize<std::uint16_t>(msg);        // 0 when msg cannot be written
+constexpr auto b = aglio::bytesOf<std::uint8_t>(Hello{.version = 1});   // std::array, fixed size only
+```
+
+`bytesOf` has no way to say no: a value that cannot be written (a count of hours past 32 bits) does not
+compile in constant evaluation and traps at run time. Use `encode` for a value that may be one.
+
+A `BytesView` is read only from a buffer that can hand out its own bytes (a span, a vector); from a
+stream it does not compile. `aglio::StaticCapacityRange` is a range whose bound is in its type.
+
+### Schema hash and preamble
+
+`aglio::shapeHashV<Size_t, Ts...>` is a 64-bit hash of what `Ts` look like on the wire: integer
+widths and signedness, floats, bools, enums' underlying types, durations' wire count and period,
+optional/expected/variant (alternatives in order), tuples, ranges (their element; a map key and
+value; a range whose type fixes its count - `std::array`, a C array, a static-extent `std::span` -
+that count too, as its reader takes no other), each struct's member
+names and shapes, a `Constant`'s bytes, a `BytesView` as the range of `std::byte` it is on the
+wire, the count type, and `aglio::wireFormat` (bumped with any change of an encoding rule). It
+leaves out type names and capacities, so a firmware's static vector and a host's `std::vector`
+agree, as do a `BytesView<32>` and a `std::vector<std::byte>`; it is the same from gcc and clang (a
+test pins a value). Enumerator names, units and meanings are not on the wire and not in it.
+
+A `TypeSerializer` of your own says how the hash sees it: `static constexpr std::uint64_t
+shapeTag` when its bytes are not the ones aglio's rules give its type's shape (a wire form of its
+own: the tag stands for it), `static constexpr bool genericShape = true` when they are (a faster
+serializer for the same bytes: hashed like the type without it). One with neither does not compile
+in a `shapeHashV` - it would be hashed by a shape its bytes may not have - and neither does
+`genericShape = true` on a type aglio has no shape for (no number, enum, range, tuple or described
+struct): that one states `shapeTag`.
+
+| `aglio::wireFormat` | aglio | the rules |
+|---|---|---|
+| 1 | 0.3.5 on (named in 0.3.7) | as described below: little-endian numbers, `Size_t` counts, one-byte bool, optional/expected flags and variant index, members in order, a duration of a minute or longer as a 32-bit count |
+| (none) | up to 0.3.4 | the same, but every duration at its rep's width |
+
+`aglio::Preamble<"Magic">` is what two ends say first: `bytes(hash)` (the magic, then the hash),
+`check(theirs, own)` -> `same` / `otherSchema` / `foreign`, and `mayBe(prefix)` to tell protocols
+apart that share a port by their first bytes.
+
+A described struct prints as a struct (`format`, `fmt`, `ostream`, `remote_fmt`) unless
+`aglio::formatAsStruct<T>` is specialized `false` - for a type with a formatter of its own. aglio's
+formatters are constrained on `aglio::FormatsAsStruct<T>` (`Described<T>` and `formatAsStruct<T>`):
+a formatter of your own constrained on `Described<T> && Something<T>` is ambiguous with them.
+Specialize it on the template instead (`formatter<Limited<T, Low, High>>`), or set
+`formatAsStruct<...>` to `false` for the types it covers.
 
 ### What goes onto the wire, and what comes off it
 

@@ -88,6 +88,15 @@ endif()
 enable_testing()
 add_test(NAME aglio_tests COMMAND test_aglio)
 
+# shapeHash with plain char signed (x86-64) and unsigned (ARM): one file, both pinned to the same values at compile time
+foreach(char_sign signed unsigned)
+    add_executable(test_aglio_shape_${char_sign}_char shape_char_sign.cpp)
+    target_add_default_build_options(test_aglio_shape_${char_sign}_char PRIVATE)
+    target_link_libraries(test_aglio_shape_${char_sign}_char PRIVATE aglio::aglio)
+    target_compile_options(test_aglio_shape_${char_sign}_char PRIVATE -f${char_sign}-char)
+    add_test(NAME aglio_shape_${char_sign}_char COMMAND test_aglio_shape_${char_sign}_char)
+endforeach()
+
 # Fuzzing: enabled whenever the compiler ships libFuzzer (clang today, gcc once it supports -fsanitize=fuzzer).
 include(CheckCXXSourceCompiles)
 set(CMAKE_REQUIRED_FLAGS -fsanitize=fuzzer-no-link)
@@ -161,12 +170,21 @@ endforeach()
 
 # Packager::requireAlwaysFits: a type too big for the frame, and one without a worst case, each fail with their own
 # message. An enum without a fixed underlying type has no value for most of what a wire can hold: refused, with what to
-# do.
+# do. A BytesView read from a stream: nothing to point into. Inbox::unpack over a fixed storage shorter than the longest
+# frame would wait for it forever (its max_size() static or a constexpr member). A TypeSerializer of one's own hashed
+# without shapeTag or genericShape, or with genericShape on a type aglio has no shape for. bytesOf of a value its
+# serializer refuses, in constant evaluation.
 foreach(
     fail_case
     "compile_fail_frame_too_small|packs into a frame longer than the"
     "compile_fail_no_worst_case|has no worst-case wire size"
-    "compile_fail_unfixed_enum|give the enum an underlying type")
+    "compile_fail_unfixed_enum|give the enum an underlying type"
+    "compile_fail_bytesview_stream|stream has nothing to point into"
+    "compile_fail_inbox_unpack_small|Storage holds fewer bytes than Packager::maxFrameSize"
+    "compile_fail_inbox_unpack_member|Storage holds fewer bytes than Packager::maxFrameSize"
+    "compile_fail_shape_no_tag|states shapeTag"
+    "compile_fail_shape_generic_unknown|has no shape of its own for this type"
+    "compile_fail_bytesof_refused|bytesOfRefusedValue")
     string(REPLACE "|" ";" fail_case "${fail_case}")
     list(GET fail_case 0 fail_test)
     list(GET fail_case 1 fail_message)

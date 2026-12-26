@@ -28,7 +28,7 @@
 // A test-only opt-in: the std::optional, std::expected and std::variant formatters below name no
 // program-defined type ([namespace.std]); accepted for tests that print those.
 // NOLINTBEGIN(bugprone-std-namespace-modification) // test-only opt-in, see above
-template<aglio::Described T>
+template<aglio::FormatsAsStruct T>
 struct std::formatter<T>;
 
 namespace aglio::format::Detail {
@@ -123,7 +123,7 @@ struct std::formatter<std::variant<Ts...>> {
 
 #endif
 
-template<aglio::Described T>
+template<aglio::FormatsAsStruct T>
 // NOLINTNEXTLINE(bugprone-std-namespace-modification) // a Described type is program-defined ([namespace.std])
 struct std::formatter<T> {
     template<typename ParseContext>

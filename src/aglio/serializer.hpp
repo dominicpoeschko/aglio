@@ -96,6 +96,33 @@ namespace Detail {
     concept IsTupleLikeButNotRange = IsTupleLike<T> && !std::ranges::range<T>;
 
     template<typename T>
+    inline constexpr bool isSubrangeV = false;
+    template<typename I, typename S, std::ranges::subrange_kind K>
+    inline constexpr bool isSubrangeV<std::ranges::subrange<I, S, K>> = true;
+
+    /// The element count a range's type fixes - a C array's extent, a static-extent std::span's, a
+    /// std::array's tuple size - which the range reader insists on (it has no resize). The most
+    /// std::size_t where the count is the object's: a vector, a string, a dynamic span, a subrange
+    /// (tuple-like, but its 2 are its iterators).
+    template<typename T>
+    consteval std::size_t fixedCount() {
+        if constexpr(std::is_bounded_array_v<T>) {
+            return std::extent_v<T>;
+        } else if constexpr(requires { requires T::extent != std::dynamic_extent; }) {
+            return T::extent;
+        } else if constexpr(IsTupleLike<T> && !isSubrangeV<T>) {
+            return std::tuple_size_v<T>;
+        } else {
+            return std::numeric_limits<std::size_t>::max();
+        }
+    }
+
+    /// A range whose element count is part of its type (fixedCount).
+    template<typename T>
+    concept FixedCountRange
+      = std::ranges::range<T> && (fixedCount<T>() != std::numeric_limits<std::size_t>::max());
+
+    template<typename T>
     concept IsMap = requires {
         typename T::mapped_type;
         typename T::key_type;
@@ -131,9 +158,18 @@ namespace Detail {
 
 }   // namespace Detail
 
+/// How T goes onto the wire with count type SizeT: `serialize(v, buffer)` and `deserialize(v, buffer)`.
+/// Each serializer also says how shapeHash (shape.hpp) sees it: `static constexpr bool genericShape =
+/// true` where it writes the bytes aglio's own rules give its type's shape (every one of aglio's
+/// does), `static constexpr std::uint64_t shapeTag` for a wire form of its own. One with neither
+/// does not compile in a shapeHash.
 template<typename T, typename SizeT>
 struct TypeSerializer;
 
+/// The bytes TypeSerializer<T, SizeT> writes for every value of T, where that is one number. The
+/// generic rules below follow the type's shape, so they hold only for a serializer that says
+/// genericShape = true: any other type has no fixed size, and neither has what holds it, unless
+/// its owner specializes this with the number its serializer writes.
 template<typename T, typename SizeT>
 struct SerializedSize;
 
@@ -143,6 +179,12 @@ concept HasFixedSerializedSize = requires {
 };
 
 namespace Detail {
+
+    /// A serializer that writes what aglio's rules give its type's shape (every one of aglio's says so).
+    template<typename T, typename SizeT>
+    concept HasGenericShape = requires {
+        requires bool { TypeSerializer<T, SizeT>::genericShape };
+    };
 
     /// The N bytes claimed for a value of fixed serialized size: one bounds check for the whole
     /// value instead of one per field.
@@ -268,6 +310,8 @@ namespace Detail {
 
 template<typename SizeT>
 struct TypeSerializer<bool, SizeT> {
+    static constexpr bool genericShape = true;
+
     AGLIO_INLINE static constexpr bool serialize(bool  value,
                                                  auto& buffer) {
         std::byte const data{value};
@@ -289,6 +333,7 @@ struct TypeSerializer<bool, SizeT> {
 /// refused (Detail::WireEnum).
 template<Detail::Trivial T, typename SizeT>
 struct TypeSerializer<T, SizeT> {
+    static constexpr bool genericShape = true;
     static_assert(Detail::wireLeafOk<T>());
 
     /// Its bytes, read as bytes. In constant evaluation, where no object can be looked at as
@@ -326,6 +371,7 @@ struct TypeSerializer<T, SizeT> {
 
 template<Described T, typename SizeT>
 struct TypeSerializer<T, SizeT> {
+    static constexpr bool genericShape = true;
     static_assert(glz::reflect<T>::size > 0 || std::is_empty_v<T>,
                   "Described type has members but glaze reflects 0. "
                   "This can happen with reference members. Provide a custom aglio::TypeSerializer "
@@ -393,6 +439,8 @@ private:
 
 template<typename T, typename SizeT>
 struct TypeSerializer<std::optional<T>, SizeT> {
+    static constexpr bool genericShape = true;
+
     template<typename Buffer>
     AGLIO_INLINE static constexpr bool serialize(std::optional<T> const& v,
                                                  Buffer&                 buffer) {
@@ -417,6 +465,8 @@ struct TypeSerializer<std::optional<T>, SizeT> {
 
 template<typename T, typename E, typename SizeT>
 struct TypeSerializer<std::expected<T, E>, SizeT> {
+    static constexpr bool genericShape = true;
+
     template<typename Buffer>
     AGLIO_INLINE static constexpr bool serialize(std::expected<T,
                                                                E> const& v,
@@ -453,6 +503,8 @@ struct TypeSerializer<std::expected<T, E>, SizeT> {
 
 template<typename... Ts, typename SizeT>
 struct TypeSerializer<std::variant<Ts...>, SizeT> {
+    static constexpr bool genericShape = true;
+
     // One alternative's (de)serialization, out of line and per alternative *type*: inlined
     // into the variant's dispatch, every alternative carried a copy of its type's code, and
     // alternatives of the same type (many commands share a request or a response type) carried
@@ -557,7 +609,8 @@ namespace Detail {
 /// 64-bit count of hours past 245 000 years) is refused, not cut.
 template<typename Rep, typename Period, typename SizeT>
 struct TypeSerializer<std::chrono::duration<Rep, Period>, SizeT> {
-    using Wire = Detail::DurationWireRep<Rep, Period>;
+    static constexpr bool genericShape = true;
+    using Wire                         = Detail::DurationWireRep<Rep, Period>;
     /// The count in memory is the count on the wire: nothing to convert, nothing to check.
     static constexpr bool asItIs = sizeof(Wire) == sizeof(Rep);
 
@@ -597,6 +650,8 @@ struct TypeSerializer<std::chrono::duration<Rep, Period>, SizeT> {
 /// (number, reference) constructor, which takes offset units (degree_Celsius) as well.
 template<auto R, typename Rep, typename SizeT>
 struct TypeSerializer<mp_units::quantity<R, Rep>, SizeT> {
+    static constexpr bool genericShape = true;
+
     template<typename Buffer>
     AGLIO_INLINE static constexpr bool serialize(mp_units::quantity<R,
                                                                     Rep> const& v,
@@ -618,6 +673,8 @@ struct TypeSerializer<mp_units::quantity<R, Rep>, SizeT> {
 
 template<Detail::IsTupleLikeButNotRange T, typename SizeT>
 struct TypeSerializer<T, SizeT> {
+    static constexpr bool genericShape = true;
+
     template<typename Buffer>
     AGLIO_INLINE static constexpr bool serialize(T const& v,
                                                  Buffer&  buffer) {
@@ -647,7 +704,8 @@ struct TypeSerializer<T, SizeT> {
 
 template<std::ranges::range T, typename SizeT>
 struct TypeSerializer<T, SizeT> {
-    using value_t = std::ranges::range_value_t<T>;
+    static constexpr bool genericShape = true;
+    using value_t                      = std::ranges::range_value_t<T>;
     static_assert(Detail::wireLeafOk<value_t>());
 
     /// The whole range at once, where it is contiguous memory and no map or set. Written so for
@@ -765,6 +823,134 @@ struct TypeSerializer<T, SizeT> {
     }
 };
 
+/// A string literal as a template argument: its characters without the terminator. At least one.
+template<std::size_t N>
+struct FixedString {
+    static_assert(N > 1,
+                  "aglio::FixedString: an empty string has no bytes to check");
+    std::array<char, N - 1> chars{};
+
+    consteval FixedString(char const (&literal)[N]) {
+        for(std::size_t i = 0; i + 1 < N; ++i) { chars[i] = literal[i]; }
+    }
+
+    static constexpr std::size_t size() { return N - 1; }
+};
+
+template<std::size_t N>
+FixedString(char const (&)[N]) -> FixedString<N>;
+
+/// A field that is always the same bytes: the characters of S, no count, no terminator. Reading
+/// fails when the bytes on the wire are others - a magic, the identity of a message kind. Not a
+/// described struct (glaze_reflect = false): it has its own serializer.
+template<FixedString S>
+struct Constant {
+    static constexpr bool                        glaze_reflect = false;
+    static constexpr std::size_t                 size          = S.size();
+    static constexpr std::array<std::byte, size> bytes         = [] {
+        std::array<std::byte, size> b{};
+        for(std::size_t i = 0; i < size; ++i) { b[i] = static_cast<std::byte>(S.chars[i]); }
+        return b;
+    }();
+
+    /// Whether `prefix` can still be the start of these bytes: false at the first byte that
+    /// differs, true once all of them are there, nullopt while the prefix is shorter and agrees.
+    static constexpr std::optional<bool> matchesPrefix(std::span<std::byte const> prefix) {
+        std::size_t const n = std::min(prefix.size(), size);
+        for(std::size_t i = 0; i < n; ++i) {
+            if(prefix[i] != bytes[i]) { return false; }
+        }
+        if(n < size) { return std::nullopt; }
+        return true;
+    }
+
+    constexpr bool operator==(Constant const&) const = default;
+};
+
+template<FixedString S, typename SizeT>
+struct TypeSerializer<Constant<S>, SizeT> {
+    static constexpr bool        genericShape = true;
+    static constexpr std::size_t n            = Constant<S>::size;
+
+    template<typename Buffer>
+    AGLIO_INLINE static constexpr bool serialize(Constant<S> const&,
+                                                 Buffer& buffer) {
+        return buffer.insert(std::span<std::byte const, n>{Constant<S>::bytes});
+    }
+
+    template<typename Buffer>
+    AGLIO_INLINE static constexpr bool deserialize(Constant<S>&,
+                                                   Buffer& buffer) {
+        std::array<std::byte, n> read{};
+        if(!buffer.extract(std::span<std::byte, n>{read})) { return false; }
+        return read == Constant<S>::bytes;
+    }
+};
+
+template<FixedString S, typename SizeT>
+struct SerializedSize<Constant<S>, SizeT> : std::integral_constant<std::size_t, S.size()> {};
+
+/// Up to Most bytes that stay where they are: written as a count and the bytes, read as a view
+/// into the input - no copy. Only from a buffer that hands out its bytes (claim() returning
+/// std::byte const*); the view is valid as long as that input is.
+template<std::size_t Most>
+struct BytesView {
+    static constexpr bool      glaze_reflect = false;
+    std::span<std::byte const> bytes{};
+
+    constexpr bool operator==(BytesView const& other) const {
+        return std::ranges::equal(bytes, other.bytes);
+    }
+};
+
+template<std::size_t Most, typename SizeT>
+struct TypeSerializer<BytesView<Most>, SizeT> {
+    static constexpr bool genericShape = true;
+    static_assert(Most <= std::numeric_limits<SizeT>::max(),
+                  "aglio::BytesView: Most needs a count Size_t can hold");
+    static constexpr std::size_t maxSerializedSize = sizeof(SizeT) + Most;
+
+    template<typename Buffer>
+    static constexpr bool serialize(BytesView<Most> const& v,
+                                    Buffer&                buffer) {
+        if(v.bytes.size() > Most) { return false; }
+        if(!TypeSerializer<SizeT, SizeT>::serialize(static_cast<SizeT>(v.bytes.size()), buffer)) {
+            return false;
+        }
+        return buffer.insert(v.bytes);
+    }
+
+    template<typename Buffer>
+    static constexpr bool deserialize(BytesView<Most>& v,
+                                      Buffer&          buffer) {
+        static_assert(
+          requires {
+              { buffer.claim(std::size_t{}) } -> std::same_as<std::byte const*>;
+          },
+          "aglio::BytesView is read only from a buffer that hands out its bytes (claim): a "
+          "stream has nothing to point into");
+        SizeT count{};
+        if(!TypeSerializer<SizeT, SizeT>::deserialize(count, buffer)) { return false; }
+        if(static_cast<std::size_t>(count) > Most) { return false; }
+        if(count == 0) {
+            v.bytes = {};
+            return true;
+        }
+        std::byte const* const at = buffer.claim(static_cast<std::size_t>(count));
+        if(at == nullptr) { return false; }
+#ifdef __clang__
+    #pragma clang diagnostic push
+    // claim() handed out exactly `count` bytes at `at`: the span is their bound
+    #pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-container"
+#endif
+        v.bytes = std::span<std::byte const>{at, static_cast<std::size_t>(count)};
+#ifdef __clang__
+    #pragma clang diagnostic pop
+#endif
+        return true;
+    }
+};
+
 template<typename SizeT>
 struct Serializer {
     template<typename Buffer,
@@ -794,18 +980,21 @@ struct Serializer {
 };
 
 template<Detail::Trivial T, typename SizeT>
+    requires Detail::HasGenericShape<T, SizeT>
 struct SerializedSize<T, SizeT> : std::integral_constant<std::size_t, sizeof(T)> {
     static_assert(Detail::wireLeafOk<T>());
 };
 
 template<typename Rep, typename Period, typename SizeT>
-    requires HasFixedSerializedSize<Rep, SizeT>
+    requires(HasFixedSerializedSize<Rep, SizeT>
+             && Detail::HasGenericShape<std::chrono::duration<Rep, Period>, SizeT>)
 struct SerializedSize<std::chrono::duration<Rep, Period>, SizeT>
   : SerializedSize<Detail::DurationWireRep<Rep, Period>, SizeT> {};
 
 #ifdef AGLIO_USE_MP_UNITS
 template<auto R, typename Rep, typename SizeT>
-    requires HasFixedSerializedSize<Rep, SizeT>
+    requires(HasFixedSerializedSize<Rep, SizeT>
+             && Detail::HasGenericShape<mp_units::quantity<R, Rep>, SizeT>)
 struct SerializedSize<mp_units::quantity<R, Rep>, SizeT> : SerializedSize<Rep, SizeT> {};
 #endif
 
@@ -857,21 +1046,23 @@ namespace Detail {
 }   // namespace Detail
 
 template<Detail::IsTupleLikeButNotRange T, typename SizeT>
-    requires(Detail::allTupleElementsHaveFixedSize<T, SizeT>())
+    requires(Detail::allTupleElementsHaveFixedSize<T, SizeT>() && Detail::HasGenericShape<T, SizeT>)
 struct SerializedSize<T, SizeT>
   : std::integral_constant<std::size_t, Detail::tupleSerializedSizeImpl<T, SizeT>()> {};
 
 template<typename T, typename SizeT>
-    requires(std::ranges::range<T> && Detail::IsTupleLike<T>
-             && HasFixedSerializedSize<std::ranges::range_value_t<T>, SizeT>)
+    requires(Detail::FixedCountRange<T>
+             && HasFixedSerializedSize<std::ranges::range_value_t<T>, SizeT>
+             && Detail::HasGenericShape<T, SizeT>)
 struct SerializedSize<T, SizeT>
   : std::integral_constant<std::size_t,
                            sizeof(SizeT)
-                             + std::tuple_size_v<T>
+                             + Detail::fixedCount<T>()
                                  * SerializedSize<std::ranges::range_value_t<T>, SizeT>::value> {};
 
 template<Described T, typename SizeT>
-    requires(Detail::allMembersHaveFixedSize<T, SizeT>() && !Detail::IsTupleLikeButNotRange<T>)
+    requires(Detail::allMembersHaveFixedSize<T, SizeT>()
+             && !Detail::IsTupleLikeButNotRange<T> && Detail::HasGenericShape<T, SizeT>)
 struct SerializedSize<T, SizeT>
   : std::integral_constant<std::size_t, Detail::describedSerializedSizeImpl<T, SizeT>()> {};
 
@@ -886,8 +1077,9 @@ inline constexpr std::size_t serializedSizeV = SerializedSize<T, SizeT>::value;
 ///  - duration: its count as it travels (Detail::DurationWireRep); (AGLIO_USE_MP_UNITS) mp-units
 ///    quantity: its rep; tuple-likes and described structs: the sum of their members;
 ///  - a range: the Size_t count and capacity x its largest element, where the capacity is known
-///    from the type alone - a static `capacity()` (a static vector, string, map or set) or a tuple
-///    size (std::array). The count stops at what Size_t can hold: the serializer refuses more.
+///    from the type alone - a static `capacity()` (a static vector, string, map or set) or a count
+///    the type fixes (a std::array, a C array, a static-extent std::span). The count stops at what
+///    Size_t can hold: the serializer refuses more.
 /// A std::vector, std::string or std::map has no such bound (a std::vector's capacity belongs to
 /// the object), and neither has anything holding one: HasMaxSerializedSize is false for it.
 /// A TypeSerializer specialisation whose wire format differs from the generic one states its bound as
@@ -958,13 +1150,14 @@ namespace Detail {
         using type = typename AssociativeContainerValueType<T>::type;
     };
 
-    /// Elements a range can hold, known from its type: a static `capacity()` or a tuple size.
+    /// Elements a range can hold, known from its type: a static `capacity()` or a count its type
+    /// fixes (fixedCount: a std::array, a C array, a static-extent span).
     template<typename T>
     consteval std::size_t staticCapacity() {
         if constexpr(requires { typename std::integral_constant<std::size_t, T::capacity()>; }) {
             return T::capacity();
-        } else if constexpr(IsTupleLike<T>) {
-            return std::tuple_size_v<T>;
+        } else if constexpr(FixedCountRange<T>) {
+            return fixedCount<T>();
         } else {
             return unboundedSize;
         }
@@ -1079,5 +1272,12 @@ concept HasMaxSerializedSize = MaxSerializedSize<T, SizeT>::value != Detail::unb
 template<typename T, typename SizeT>
     requires HasMaxSerializedSize<T, SizeT>
 inline constexpr std::size_t maxSerializedSizeV = MaxSerializedSize<T, SizeT>::value;
+
+/// A range whose most elements are known from its type: a static capacity() (a static vector,
+/// string, map or set) or a count its type fixes (a std::array, a C array, a static-extent
+/// std::span). What maxSerializedSizeV needs of a range.
+template<typename T>
+concept StaticCapacityRange
+  = std::ranges::range<T> && (Detail::staticCapacity<T>() != Detail::unboundedSize);
 
 }   // namespace aglio

@@ -172,6 +172,44 @@ public:
 template<typename Buffer>
 DynamicDeserializationView(Buffer&) -> DynamicDeserializationView<Buffer>;
 
+/// Memory the caller owns as a buffer to pack or encode into: a ring's contiguous reserve, a DMA
+/// block. Grows up to the span's end and never past it; size() is what was written.
+struct SpanBuffer {
+    static constexpr bool fixedCapacity = true;
+
+    std::span<std::byte> room;
+    std::size_t          used{};
+
+    constexpr explicit SpanBuffer(std::span<std::byte> memory AGLIO_LIFETIMEBOUND) : room{memory} {}
+
+    [[nodiscard]] constexpr std::byte* data() const { return room.data(); }
+
+    [[nodiscard]] constexpr std::size_t size() const { return used; }
+
+    [[nodiscard]] constexpr std::size_t max_size() const { return room.size(); }
+
+    [[nodiscard]] constexpr bool empty() const { return used == 0; }
+
+    /// Nothing written: the whole span is room again, for the next frame.
+    constexpr void clear() { used = 0; }
+
+    /// Refuses to grow past the span (the views check max_size() before): it stays as it was.
+    constexpr void resize(std::size_t n) {
+        if(n <= room.size()) { used = n; }
+    }
+
+    constexpr std::byte& operator[](std::size_t i) const { return room[i]; }
+
+    [[nodiscard]] constexpr auto begin() const { return room.begin(); }
+
+    [[nodiscard]] constexpr auto end() const {
+        return std::next(room.begin(), static_cast<std::ptrdiff_t>(used));
+    }
+
+    /// What was written.
+    [[nodiscard]] constexpr std::span<std::byte> written() const { return room.first(used); }
+};
+
 template<typename Stream>
 struct StreamSerializationView {
 private:
